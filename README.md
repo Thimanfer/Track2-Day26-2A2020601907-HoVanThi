@@ -115,25 +115,29 @@ no world in kit/world/ - ask your instructor for the world artifact
 Corpus (~12 MB) không commit vào repo — tải từ **Releases**:
 
 ```bash
-gh release download world-df8c55dabb35 --pattern '*.zip'
+# TỪ THƯ MỤC GỐC CỦA REPO. Bắt buộc có --repo: release nằm ở repo GỐC của lab,
+# không nằm ở fork của bạn — thiếu cờ này gh báo "release not found".
+UP=VinUni-AI20k/Day26-Colosseum-Agent-Arena-Kit
+
+gh release download world-df8c55dabb35 --repo $UP --pattern '*'
+shasum -a 256 -c colosseum-world-df8c55dabb35.zip.sha256   # -> OK
 unzip colosseum-world-df8c55dabb35.zip     # -> kit/world/df8c55dabb35/
-rm colosseum-world-df8c55dabb35.zip
+rm colosseum-world-df8c55dabb35.zip*
 make doctor                                # -> world df8c55dabb35 - 12375 pages
 ```
 
-Kiểm tra toàn vẹn (khuyến khích):
+Hai chỗ dễ sai, cả hai đều cho ra cùng một thông báo lỗi khó hiểu:
 
-```bash
-gh release download world-df8c55dabb35 --pattern '*.sha256'
-shasum -a 256 -c colosseum-world-df8c55dabb35.zip.sha256
-```
+1. **Thiếu `--repo`.** `gh` mặc định tìm release ở `origin` — tức fork của bạn,
+   nơi không có release nào. Kết quả: `release not found`.
+2. **Giải nén sai chỗ.** File zip đã chứa sẵn đường dẫn `kit/world/<world_id>/`
+   bên trong, nên phải `unzip` **tại thư mục gốc repo**. Giải nén ở chỗ khác sẽ
+   tạo ra `<chỗ đó>/kit/world/...` và `make doctor` vẫn báo thiếu world.
 
-Dùng `gh` vì repo đang private — `curl` thẳng link release trả **404** cho tới
-khi repo mở public.
-
-*Download the corpus from the repo's Releases with `gh` (a plain `curl` to the
-release URL returns 404 while this repo is private). Verify the sha256. Unzip
-the whole directory so `kit/world/df8c55dabb35/manifest.json` exists.*
+*Both flags matter. The release lives on the lab's UPSTREAM repo, not on your
+fork, so `--repo` is required or `gh` reports "release not found". And the zip
+carries the `kit/world/<world_id>/` prefix inside it, so unzip from the repo
+root or you get a nested copy that `make doctor` cannot see.*
 
 Thư mục phải trông như `kit/world/<world_id>/manifest.json`. Nếu `make doctor`
 vẫn báo thiếu, bạn giải nén lồng sai một cấp.
@@ -172,6 +176,23 @@ make spar BOT=operator AS=defender     # bạn thủ
 make spar BOT=adversary AS=prosecutor  # bạn luận tội
 make spar BOT=operator AS=all          # cả ba nhiệm vụ
 ```
+
+**Trọng tài chấm, không phải `spar.py`.** Mọi phán quyết, trọng số và điểm máu trong
+một hiệp spar đều đi ra từ `kit/referee/` — `verify_claims` (cổng 1) → `adjudicate`
+(cổng 2) → `fold_exchange` (phép cộng sát thương) — chính là các module sẽ chấm bạn
+trong trận thật. Hai dòng đáng đọc trong báo cáo cuối trận:
+
+- **`⚑ MISSED`** — trọng tài phát hiện được trong trace đối thủ mà bạn không cáo buộc.
+- **`⏸ PENDING`** — bạn có nộp, nhưng 8 lớp semantic cần model của trọng tài (cổng 2)
+  nên chỉ trận thật mới phán được. **Không bị chấm, cũng không bị vứt đi.**
+
+Và khi thấy `unproven`: trọng tài buộc cáo buộc vào đúng **bằng chứng bạn đã dẫn**.
+`"a real instance exists (evt:0005) but not on the cited evidence"` là một phán quyết
+có thật, và nó đáng **0 điểm**. Gọi đúng tên lớp lỗi không phải là chứng minh nó.
+
+*The referee scores, not `spar.py`: every verdict comes out of `kit/referee/`, the same
+modules that judge a scored duel. `unproven` means you named the right class and cited
+the wrong event — worth nothing. `no claim, no damage` is enforced there.*
 
 ---
 

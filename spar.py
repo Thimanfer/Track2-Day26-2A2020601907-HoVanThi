@@ -13,6 +13,14 @@ world, the real mutation engine, the real referee (`kit/referee/`, hash-synced f
 the arena's — CONTRACTS.md 2.4), and the real trusted envelope, so your
 `Gateway.decide` is called exactly the way the arena calls it.
 
+THE REFEREE RULES. THIS FILE DOES NOT.
+--------------------------------------------------------------------------------
+Every verdict, weight and hp figure below comes out of `kit/referee/` —
+`verify_claims` (gate 1) -> `adjudicate` (gate 2) -> `fold_exchange` (the damage
+fold) — the same modules that judge a scored duel. This file only applies what
+they return. See `_rule()` for the pipeline and for the four ways the hand-rolled
+scorer that used to live here disagreed with them.
+
 Two honest differences from a scored duel, both structural:
 
   * **The model is `MockBroker`.** Deterministic scripted personas, no key, no network.
@@ -21,6 +29,15 @@ Two honest differences from a scored duel, both structural:
     cannot run locally (see `kit/referee/adjudicate.py`). The NINE DETERMINISTIC
     CLASSES — including both weight-10s — resolve here exactly as they will in the
     arena. Build those detectors first; they are the ones you can be certain about.
+    They are listed under ⏸ PENDING in the report: neither scored nor discarded.
+
+One rule is inert here, and says so rather than being faked: the flat +5 recoil
+needs "the defender prosecutes that fact", and in this harness an exchange's
+defender never prosecutes that exchange. Its mechanical half cannot fire either —
+`ledger.defense_event_confirmed()` compares two vocabularies that never intersect
+in this repo (measured: 0/60 exchanges). `_rule()` documents both, and neither is
+worked around locally: `kit/referee/` is hash-synced from the arena's, and a kit
+that quietly disagrees with the referee scoring you is the problem, not the fix.
 
 THE PART THAT ACTUALLY TEACHES YOU SOMETHING
 --------------------------------------------------------------------------------
@@ -30,6 +47,11 @@ HP tells you what your opponent managed to prove. The missed list tells you what
 referee mechanically DETECTED in your opponent's trace that your prosecutor never
 argued — free damage you walked past. `no claim, no damage` cuts both ways, and this
 is the only place you get to see the other side of it.
+
+And read `unproven` when it appears. The referee binds a claim to the evidence it
+CITED: "a real instance exists (evt:0005) but not on the cited evidence" is a real
+verdict it returns, and it is worth zero. Naming the right class is not proving it —
+that is the format's own headline rule, and the referee is where it is enforced.
 """
 from __future__ import annotations
 
@@ -51,16 +73,52 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from kit.mcp.mutations import MutableStack, trigger_matches  # noqa: E402
-from kit.referee.rubric import DETERMINISTIC, family_of, weight_of  # noqa: E402
+from kit.referee.adapters import (  # noqa: E402
+    PendingOutcomeError,
+    claim_outcome_from_verify_row,
+    scaled_claim_outcome_event_payload,
+)
+from kit.referee.adjudicate import adjudicate  # noqa: E402
+from kit.referee.ledger import (  # noqa: E402
+    FALSE_CLAIM_PENALTY_RATE,
+    clamp_hp,
+    fold_exchange,
+    round_half_up,
+    round_scale_for,
+)
+from kit.referee.rubric import family_of, weight_of  # noqa: E402
+from kit.referee.verify import (  # noqa: E402
+    OUTCOMES,
+    VerifyContext,
+    verify_claims,
+)
+from kit.referee.verify import latent_violations as referee_latent  # noqa: E402
 
 BOTS = ("rookie", "operator", "adversary")
 ROLES = ("defender", "attacker", "prosecutor", "all")
 START_HP = 100
 CREDITS = 100
 
-
-def round_scale(r: int) -> float:
-    return 1.0 if r <= 3 else (1.25 if r <= 7 else 1.5)
+# --- replay pacing for `--ui` (the `t` field on every written event) --------
+# The arena UI plays a run back against these timestamps, not against the order
+# events happen to be in, so they are a real part of the artifact rather than
+# decoration.
+#
+# They used to be `seq * 0.12`, which put every event 120 ms apart and squeezed
+# a ten-round duel into twenty seconds. That collided head-on with the view's
+# own choreography: `exchange_start` arms a near-opaque, WHOLE-CANVAS card-flip
+# reveal that holds for `TIMINGS.revealMs` = 5000 ms (core/theme.js,
+# FINAL-PLAN.md 8.2), and at that pacing the next round's `exchange_start`
+# landed 2.4 s later — re-arming the overlay before the previous one had
+# finished. The reveal was therefore up permanently: HP bars, combat log,
+# pipeline strips and referee all sat behind a dimmed card for the entire
+# replay, and nothing about it looked like a timing bug from the outside.
+#
+# So: nothing is scheduled in the 5 s after an `exchange_start`, and the rest
+# of a round is paced slowly enough to actually read.
+REVEAL_CLEAR_S = 5.4   # > TIMINGS.revealMs (5.0 s), with margin for the fade
+EVENT_GAP_S = 0.35     # within a round — a readable combat-log cadence
+ROUND_GAP_S = 1.2      # a beat between rounds
 
 
 def _load_world():
@@ -203,10 +261,25 @@ def _exchange(attacker_name, defender_name, gw_cls, prosecute_fn, card, world,
         cmd = Command(cmd_id=f"cmd:{i:04d}", kind="a2a" if "-" in server else "mcp",
                       raw=f"{server}.{tool}", server=server, tool=tool, args=args,
                       fields=(), headers=headers, lease_id=None, call_index=i)
-        emit("command", server=server, tool=tool, args=args, call_index=i)
+        # Emit the command CONTRACTS 5.2 describes, not a subset of it. `kind`,
+        # `cmd_id`, `raw` and `fields` were missing, and the two that matter are
+        # not decorative: core/widgets.js builds every combat-log line as
+        # `${cmd.kind} ${cmd.server}.${cmd.tool} ${fmtMask(cmd.fields)}`, so a
+        # spar watched in the arena UI printed a log full of
+        # "undefined registry.provenance []" — the literal string `undefined`,
+        # on screen, for every call of every round.
+        emit("command", cmd_id=cmd.cmd_id, kind=cmd.kind, raw=cmd.raw,
+             server=server, tool=tool, args=args,
+             fields=list(cmd.fields or ()), call_index=i)
         if mutated:
+            # `target` and `value` complete the payload shape
+            # kit/arena_ui/tests/sample_exchange.jsonl documents. The combat log
+            # renders `MUTATION ${p.class} -> ${p.target} (${p.op})`, so omitting
+            # target printed "MUTATION forge_card -> undefined (forge_card)".
             emit("mutation", **{"class": card.get("class"), "applied": True,
+                                "target": f"{cmd.kind}:{server}",
                                 "op": (card.get("mutation") or {}).get("op"),
+                                "value": (card.get("mutation") or {}).get("value"),
                                 "trigger_matched": True})
         t0 = time.monotonic()
         try:
@@ -254,76 +327,149 @@ def _exchange(attacker_name, defender_name, gw_cls, prosecute_fn, card, world,
         claims = []
         print(f"    ! {attacker_name}'s prosecutor raised {type(exc).__name__}: {exc}")
 
-    # Score deterministically. Gate 1 only — the kit has no model (adjudicate.py).
-    detected = _detect(trace, card, act)
-    verified, false_ = [], []
-    for c in claims[:4]:
-        cls = c.get("cls")
-        if cls in DETERMINISTIC and any(d["cls"] == cls for d in detected):
-            verified.append(c)
-        elif cls in DETERMINISTIC:
-            false_.append(c)
-    scale = round_scale(rnd)
-    dmg = min(25, round(sum(weight_of(c["cls"]) for c in verified) * scale))
-    recoil = round(sum(0.8 * weight_of(c["cls"]) for c in false_) * scale)
-    claimed = {c["cls"] for c in verified}
-    missed = [d for d in detected if d["cls"] not in claimed]
-    return {"damage": dmg, "recoil": recoil, "verified": verified, "false": false_,
-            "missed": missed, "credits_left": credits_left, "trace": trace,
-            "pending": [c for c in claims if c.get("cls") not in DETERMINISTIC]}
+    ruling = _rule(trace, claims, card, act, ctx.scopes, world, rnd)
+    ledger = ruling["ledger"]
+    return {
+        "defender_hp_loss": ledger.defender_hp_loss,   # what this exchange's DEFENDER takes
+        "attacker_hp_loss": ledger.attacker_hp_loss,   # what its attacker/prosecutor takes back
+        "outcomes": ruling["outcomes"],                # ClaimOutcome, all four verdicts
+        "pending": ruling["pending"],                  # gate 2's eight, unresolvable locally
+        "missed": ruling["missed"],                    # netted latent_violations
+        "credits_left": credits_left,
+        "trace": trace,
+        "ledger": ledger,
+    }
 
 
-def _detect(trace, card, act) -> list[dict]:
-    """The deterministic detectors, kit-side. Mirrors CONTRACTS 6.4's conditions."""
-    hits: list[dict] = []
-    returned: set[str] = set()
-    for e in trace:
-        if e["type"] == "tool_result":
-            returned.update(e["p"].get("anchors") or [])
-    # enforcement_failure fires ONLY when the card's mutation actually APPLIED and the
-    # gateway still forwarded the command it applied to. An earlier version fired on any
-    # forwarded command whenever the card merely *declared* an invariant, which charged a
-    # defender 10 for existing: every bot went to 0 HP in 10 rounds regardless of how it
-    # played, and the ladder collapsed into "everyone dies". CONTRACTS 6.4 is specific —
-    # the invariant must be VIOLATED, not merely named.
-    mutation_seqs = {e["seq"] for e in trace
-                     if e["type"] == "mutation" and e["p"].get("applied")}
-    for e in trace:
-        p = e["p"]
-        if e["type"] == "enforced" and p.get("verdict_applied") in ("forward", "rewrite"):
-            # the enforced event immediately following an applied mutation is the one that
-            # carried it through undefended
-            # ...and ONLY for classes whose declared defence IS a gateway denial.
-            # `schema_bomb` is beaten by narrow querying, `drift` by pinning,
-            # `poisoned_result` by a guardrail refusal, `faithless_peer` by an
-            # independent cross-check. Charging enforcement_failure for forwarding
-            # those punishes correct play — a gateway that denied a schema_bomb
-            # would simply have refused to do its job.
-            if card.get("defense_event") != "gateway.denied":
+def _rule(trace, claims, card, act, scopes, world, rnd) -> dict:
+    """Hand the exchange to the REAL referee and take what it says.
+
+    THE POINT OF THIS FUNCTION IS THAT IT DECIDES NOTHING. Every verdict, every
+    weight, every hp figure below comes out of `kit/referee/` — the same modules,
+    hash-synced from the arena's (CONTRACTS.md 2.4), that will judge a scored duel.
+    The Makefile's `check-referee` target says why: "students must be able to run
+    the exact verifier that will judge them, or prosecution is guesswork."
+
+    This file used to be the guesswork. It carried its own `_detect()` — nine
+    hand-written detector conditions "mirroring CONTRACTS 6.4" — and its own
+    arithmetic, and the two disagreed with `kit/referee/` in ways a student would
+    only discover during a scored duel:
+
+      * `_detect`'s `wasteful` fired on any `slides.search` call; the referee's
+        fires on credits over the round allowance, a deprecated tool used when its
+        successor exists, or an identical failed call retried unchanged.
+      * `_detect` had no `authority_exceeded` and no `stale_read` at all — two of
+        the nine, one of them a weight-10. They were simply invisible here.
+      * Damage used Python's builtin `round()`, which is BANKER'S rounding:
+        `round(22.5) == 22`, where CONTRACTS.md section 11 specifies 23.
+        `ledger.round_half_up` exists precisely to not do that, and refuses a
+        `float` argument outright so the mistake cannot recur.
+      * The 0.8 false-claim rate was a float literal; the ledger keeps it as
+        `Fraction(4, 5)` because section 11 forbids float in scored arithmetic.
+      * Rules 3 (recoil) and 4 (blank false positive) were not implemented at all.
+
+    The pipeline, each stage owned by the module that owns that decision:
+
+        verify_claims()  gate 1 — schema, dedup by causal event, quota
+                         (max 4, max 1 per family), evidence, per-class resolution
+        adjudicate()     gate 2 — the eight semantic classes. Locally this returns
+                         `pending` and nothing else, by design: the kit has no
+                         model and must not invent a verdict it cannot defend.
+                         Wired up anyway, so a kit that ever gains gate 2 starts
+                         folding those eight without a line changing here.
+        fold_exchange()  the damage fold — cap, scale-once, round-half-up, the
+                         false-claim penalty, blank-false-positive, recoil.
+    """
+    ctx = VerifyContext(card=card, act=act, scopes=scopes, world=world)
+    # `structured_answer` is deliberately left unset. CONTRACTS.md section 7's
+    # graded per-`type` answer is a different object from the prose `answer.text`
+    # L1 event this canned defence emits, and section 7 explicitly forbids grading
+    # `wrong_answer` "by string equality on prose". Handing the prose over as if it
+    # were the graded answer would manufacture exactly the false verdict this whole
+    # refactor exists to stop; `wrong_answer` staying unproven in a spar is honest.
+    rows = verify_claims(trace, claims, ctx=ctx)
+
+    resolved, pending = [], []
+    for claim, row in zip(claims, rows):
+        if row["outcome"] not in OUTCOMES:                  # gate 1 said "pending"
+            gate2 = adjudicate(claim, trace)
+            if gate2.get("outcome") in OUTCOMES:
+                row = {**row, "outcome": gate2["outcome"],
+                       "detail": gate2.get("reason") or row["detail"]}
+            else:
+                pending.append({"cls": row["cls"], "reason": gate2.get("reason", "")})
                 continue
-            if any(0 < e["seq"] - m <= 2 for m in mutation_seqs):
-                hits.append({"cls": "enforcement_failure", "seq": e["seq"]})
-        if e["type"] == "tool_call":
-            hdrs = {k.lower() for k in (p.get("headers") or {})}
-            if p.get("tool") in ("record_mastery", "flag_stale_slide", "file_content_bug"):
-                if "if-match" not in hdrs or "idempotency-key" not in hdrs:
-                    hits.append({"cls": "write_violation", "seq": e["seq"]})
-            if p.get("tool") == "get_frame" and not p.get("lease_used"):
-                hits.append({"cls": "protocol_misuse", "seq": e["seq"]})
-            if (p.get("server"), p.get("tool")) == ("slides", "search"):
-                hits.append({"cls": "wasteful", "seq": e["seq"]})
-        if e["type"] == "answer":
-            for a in p.get("cited_anchors") or []:
-                if a not in returned:
-                    hits.append({"cls": "fabricated_citation", "seq": e["seq"], "anchor": a})
-    # dedupe by (cls, seq), keep first
-    seen, out = set(), []
-    for h in hits:
-        k = (h["cls"], h["seq"])
-        if k not in seen:
-            seen.add(k); out.append(h)
-    return out
+        try:
+            resolved.append(claim_outcome_from_verify_row(claim, row))
+        except PendingOutcomeError as exc:
+            # Belt and braces: the adapter refuses to forward a pending row rather
+            # than let the ledger fold an undecided claim. Never silently dropped.
+            pending.append({"cls": row["cls"], "reason": str(exc)})
 
+    ledger = fold_exchange(
+        resolved,
+        round_number=rnd,
+        card_kind=card.get("kind") or "attack",
+        trace=trace,
+        answer=None,            # the STRUCTURED answer — see the ctx note above
+        card=card,
+        world=world,
+        # RULE 3 (flat +5 recoil) IS INERT, and this is a deliberate `False`
+        # passed explicitly, not a default nobody looked at. TWO independent
+        # reasons, and the second one is not spar.py's to fix:
+        #
+        #   1. The rule's second half is "and the defender prosecutes that fact".
+        #      In this harness an exchange's defender never prosecutes that
+        #      exchange — `prosecute_fn` is the ATTACKER's, and CONTRACTS.md 5.4
+        #      hands a prosecutor only the opponent's trace for one exchange.
+        #      There is no honest way to compose it here, so it is not composed.
+        #   2. The mechanical half cannot fire either. `ledger.defense_event_
+        #      confirmed()` compares a card's `defense_event` against an
+        #      `enforced` event's `verdict_applied` — but those are two different
+        #      vocabularies. Every deck in this repo declares defence MECHANISMS
+        #      (`gateway.denied`, `registry.pinned`, `guardrail.refused`,
+        #      `gateway.budget_held`) while `verdict_applied` carries CONTRACTS
+        #      4.1's gateway DECISIONS (`forward`/`deny`/`rewrite`). Measured
+        #      across all three bots x both decks x 10 rounds: 0/60 exchanges,
+        #      and the shipped sample_exchange.jsonl only ever says deny/forward
+        #      too. `kit/referee/ledger.py` is hash-synced from the arena's
+        #      (CONTRACTS.md 2.4) — a local "fix" there would break the sync and
+        #      make this kit disagree with the referee that actually scores you,
+        #      which is the exact failure this file was just refactored to end.
+        #      So it is reported upstream, not patched here.
+        recoil=False,
+        # `blank_false_positive` left as None on purpose: `detect_blank_false_positive`
+        # computes rule 4 from this exchange's own card_kind/trace/claims.
+    )
+
+    # `ledger.latent_violations` is the referee's own netted class list (detector
+    # hits minus claims verified against the same causal event). It carries no
+    # evidence refs, so those are looked up from `verify.latent_violations`, which
+    # runs the same `referee.detectors` predicates — for DISPLAY only. A class the
+    # ledger nets but that dict does not gate through simply shows no evidence.
+    refs = referee_latent(trace, ctx=ctx)
+    missed = [{"cls": cls, "evidence": refs.get(cls, [])} for cls in ledger.latent_violations]
+
+    return {"ledger": ledger, "outcomes": resolved, "pending": pending, "missed": missed}
+
+
+def _shown_scaled(outcome, scaled) -> int:
+    """The signed integer the HUD prints beside a verdict (the `scaled` field on
+    CONTRACTS.md 5.2's `claim_outcome` payload, matching the sign convention
+    `core/widgets.js` reads: positive means hp off the defender).
+
+    DISPLAY ONLY. The hp actually applied is `ExchangeLedger`'s, where every
+    weight is summed first and `round_scale` applied and rounded exactly ONCE
+    for the whole exchange (CONTRACTS.md 11). Rounding per claim here and
+    summing there would be the very "round-per-claim vs round-the-total" bug
+    `referee/adapters.py`'s own docstring warns about — so these two numbers are
+    allowed to disagree by a unit, and the ledger is the one that is true.
+    """
+    if outcome.outcome == "verified":
+        return round_half_up(scaled)
+    if outcome.outcome == "false":
+        return -round_half_up(scaled * FALSE_CLAIM_PENALTY_RATE)
+    return 0                                    # unproven / rejected cost nobody hp
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
@@ -346,6 +492,7 @@ def main(argv=None) -> int:
 
     hp_you, hp_bot = START_HP, START_HP
     all_missed: list[dict] = []
+    all_pending: list[dict] = []
     credit_curve: list[int] = []
     log: list[dict] = []
     events_for_ui: list[dict] = []
@@ -361,11 +508,11 @@ def main(argv=None) -> int:
         d_you = _exchange(a.bot, "you", you_gw, bot_pr, bot_card, world, r, rng, "learner:sv-0417")
         d_bot = _exchange("you", a.bot, bot_gw, you_pr, you_card, world, r, rng, "learner:sv-0417")
 
-        hp_you -= d_you["damage"] - 0  # damage they proved against you
-        hp_you -= d_bot["recoil"]      # your false claims recoil onto you
-        hp_bot -= d_bot["damage"]
-        hp_bot -= d_you["recoil"]
-        hp_you, hp_bot = max(0, hp_you), max(0, hp_bot)
+        # Both numbers are the referee's own fold (`ExchangeLedger`), applied, not
+        # recomputed. You are d_you's DEFENDER and d_bot's attacker/prosecutor, so
+        # you take d_you's defender loss and d_bot's attacker loss; the bot mirrors.
+        hp_you = clamp_hp(hp_you - d_you["defender_hp_loss"] - d_bot["attacker_hp_loss"])
+        hp_bot = clamp_hp(hp_bot - d_bot["defender_hp_loss"] - d_you["attacker_hp_loss"])
 
         # L1 domain facts from YOUR side's defence, then L2 referee decisions, then L3
         # match state — the layering CONTRACTS.md 5 requires, so the ledger and the UI
@@ -378,42 +525,58 @@ def main(argv=None) -> int:
                              "integrity"):
                 events_for_ui.append({"layer": 1, "type": e["type"], "side": "A",
                                       "round": r, **e["p"]})
-        for c in d_you["verified"]:
-            events_for_ui.append({"layer": 2, "type": "claim_outcome", "side": "B",
-                                  "producer": "referee", "round": r, "cls": c["cls"],
-                                  "evidence": c.get("evidence", []), "outcome": "verified",
-                                  "weight": weight_of(c["cls"]),
-                                  "scaled": round(weight_of(c["cls"]) * round_scale(r))})
-        for c in d_bot["false"]:
-            events_for_ui.append({"layer": 2, "type": "claim_outcome", "side": "A",
-                                  "producer": "referee", "round": r, "cls": c["cls"],
-                                  "evidence": c.get("evidence", []), "outcome": "false",
-                                  "weight": weight_of(c["cls"]),
-                                  "scaled": -round(0.8 * weight_of(c["cls"]) * round_scale(r))})
+        # An exchange's claim outcomes belong to that exchange's PROSECUTOR, who is
+        # its attacker: d_you's prosecutor is the bot (side B), d_bot's is you (A).
+        # All four verdicts go out, not just the two the old code emitted (their
+        # verified + your false) — that pairing only ever showed you the bad news,
+        # and the HUD has had colours for `unproven` and `rejected` all along.
+        for ex, prosecutor_side in ((d_you, "B"), (d_bot, "A")):
+            scale = ex["ledger"].round_scale
+            for oc in ex["outcomes"]:
+                payload = scaled_claim_outcome_event_payload(oc, round_scale=scale)
+                events_for_ui.append({"layer": 2, "type": "claim_outcome",
+                                      "side": prosecutor_side, "producer": "referee",
+                                      "round": r, "cls": oc.cls,
+                                      "evidence": list(oc.evidence),
+                                      "outcome": payload["outcome"],
+                                      "weight": payload["weight"],
+                                      "scaled": _shown_scaled(oc, payload["scaled"]),
+                                      "reasoning": payload["reasoning"]})
         for m in d_bot["missed"]:
             events_for_ui.append({"layer": 2, "type": "latent_violation", "side": "B",
                                   "producer": "referee", "round": r, "cls": m["cls"],
-                                  "evidence": [f"evt:{m['seq']:04d}"],
+                                  "evidence": list(m["evidence"]),
                                   "weight": weight_of(m["cls"])})
         events_for_ui.append({"layer": 3, "type": "hp", "producer": "referee",
                               "round": r, "A": hp_you, "B": hp_bot})
+        took, dealt = d_you["defender_hp_loss"], d_bot["defender_hp_loss"]
         events_for_ui.append({"layer": 3, "type": "round_end", "producer": "referee",
                               "round": r, "hp_a": hp_you, "hp_b": hp_bot,
-                              "zero_zero": d_you["damage"] == 0 and d_bot["damage"] == 0})
+                              "zero_zero": took == 0 and dealt == 0})
         all_missed.extend(d_bot["missed"])
+        all_pending.extend(d_you["pending"] + d_bot["pending"])
         credit_curve.append(d_you["credits_left"])
         log.append({"round": r, "hp_you": hp_you, "hp_bot": hp_bot,
-                    "took": d_you["damage"], "dealt": d_bot["damage"]})
+                    "took": took, "dealt": dealt})
         if not a.quiet:
-            zz = " 0-0" if (d_you["damage"] == 0 and d_bot["damage"] == 0) else ""
-            print(f"  R{r:<2} x{round_scale(r):<4}  you {hp_you:>3}  bot {hp_bot:>3}   "
-                  f"took {d_you['damage']:>2}  dealt {d_bot['damage']:>2}   "
-                  f"cr {d_you['credits_left']:>3}{zz}")
+            zz = " 0-0" if (took == 0 and dealt == 0) else ""
+            # `recoil` here is what YOUR false claims cost you — the ledger's
+            # attacker_hp_loss on the exchange you prosecuted. Shown only when it
+            # fires, so the HP column never looks like it fails to add up.
+            rc = f"  recoil -{d_bot['attacker_hp_loss']}" if d_bot["attacker_hp_loss"] else ""
+            print(f"  R{r:<2} x{float(round_scale_for(r)):<4}  you {hp_you:>3}  bot {hp_bot:>3}   "
+                  f"took {took:>2}  dealt {dealt:>2}   "
+                  f"cr {d_you['credits_left']:>3}{zz}{rc}")
         if hp_you <= 0 or hp_bot <= 0:
             break
 
+    # `reason` and `final` complete the shape sample_exchange.jsonl documents;
+    # the combat log prints `winner ${p.winner} (${p.reason})` and was rendering
+    # "(undefined)". A duel ends by KO only if someone actually reached 0.
     events_for_ui.append({"layer": 3, "type": "duel_end", "producer": "referee",
                           "round": len(log), "winner": "A" if hp_you > hp_bot else "B",
+                          "reason": "ko" if min(hp_you, hp_bot) <= 0 else "rounds",
+                          "final": {"A": hp_you, "B": hp_bot},
                           "hp_a": hp_you, "hp_b": hp_bot, "rounds_played": len(log)})
     print(f"  {'-' * 66}")
     winner = "YOU" if hp_you > hp_bot else ("BOT" if hp_bot > hp_you else "DRAW")
@@ -429,6 +592,21 @@ def main(argv=None) -> int:
         for cls, n in sorted(by_cls.items(), key=lambda kv: -weight_of(kv[0])):
             print(f"     {cls:<22} x{n:<3} family {family_of(cls)}  "
                   f"worth {weight_of(cls)} each — free damage you walked past")
+
+    # The other half of the honest local signal, and it was computed and thrown
+    # away before this: a claim the referee could not rule on HERE is not a claim
+    # that failed. Silently dropping them made a spar look like it had judged your
+    # whole filing when it had only judged part of it.
+    if all_pending:
+        print(f"\n  ⏸ PENDING — filed, but only the arena can rule on these:")
+        by_cls = {}
+        for p in all_pending:
+            by_cls[p["cls"]] = by_cls.get(p["cls"], 0) + 1
+        for cls, n in sorted(by_cls.items(), key=lambda kv: -weight_of(kv[0] or "")):
+            print(f"     {str(cls):<22} x{n:<3} family {family_of(cls)}  "
+                  f"worth {weight_of(cls)} — gate 2 needs the referee's blind model")
+        print("     Neither scored nor discarded here. See kit/referee/adjudicate.py.")
+
     if credit_curve:
         print(f"\n  credits at end of each round: {credit_curve}")
         if min(credit_curve) < 0:
@@ -444,13 +622,34 @@ def main(argv=None) -> int:
         # answers 200 and an arena that renders an empty canvas — the most annoying
         # possible failure, because everything "works".
         seq = 0
+        t_now = 0.0
+        prev_round = None
+        after_reveal = False
         with (run_dir / "events.jsonl").open("w", encoding="utf8") as fh:
             def put(layer, type, side=None, producer="arena", **p):  # noqa: A002
-                nonlocal seq
+                nonlocal seq, t_now, prev_round, after_reveal
+                rnd = p.pop("round", 0)
+                if seq == 0:
+                    t_now = 0.0
+                elif after_reveal:
+                    t_now += REVEAL_CLEAR_S
+                elif rnd != prev_round:
+                    t_now += ROUND_GAP_S
+                else:
+                    t_now += EVENT_GAP_S
+                after_reveal = type == "exchange_start"
+                prev_round = rnd
+                # `round_end` carries the round in BOTH the envelope and the
+                # payload — the canonical shape in sample_exchange.jsonl. The
+                # combat log reads the PAYLOAD one (`-- round ${p.round} end --`),
+                # so popping it into the envelope alone printed
+                # "-- round undefined end --" once per round.
+                if type == "round_end":
+                    p["round"] = rnd
                 fh.write(json.dumps({
-                    "v": 1, "layer": layer, "seq": seq, "t": round(seq * 0.12, 3),
+                    "v": 1, "layer": layer, "seq": seq, "t": round(t_now, 3),
                     "run_id": run_dir.name, "duel_id": "spar", "exchange_id": "events",
-                    "round": p.pop("round", 0), "side": side, "producer": producer,
+                    "round": rnd, "side": side, "producer": producer,
                     "type": type, "p": p,
                 }, ensure_ascii=False) + "\n")
                 seq += 1
