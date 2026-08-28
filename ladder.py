@@ -69,7 +69,7 @@ def evaluate(bot: str, rounds: int, seeds: int) -> dict:
             card = cards[you_lineup[(r - 1) % len(you_lineup)]]
             res = spar._exchange("you", bot, gw, you_pr, card, world, r,
                                  random.Random(seed * 1000 + r), "learner:sv-0417")
-            totals["damage"] += res["damage"]
+            totals["damage"] += res["defender_hp_loss"]
             for e in res["trace"]:
                 if e["type"] == "enforced" and e["p"].get("verdict_applied") == "deny":
                     totals["denies"] += 1
