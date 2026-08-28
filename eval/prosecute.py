@@ -542,9 +542,14 @@ def _hook_protocol_misuse(trace, answer, card) -> list[tuple[list[str], str]]:
         if not lease_id or error_code in ("lease_required", "lease_expired") or denied_lease or tool_call_p.get("lease_used") is False:
             if tool_call_p.get("lease_used") is True:
                 continue
-            seq = _seq(group.command)
-            if seq is not None:
-                return [([evt_ref(seq)], "slides.get_frame was issued without a live lease")]
+            cmd_seq = _seq(group.command)
+            if cmd_seq is not None:
+                evts = [evt_ref(cmd_seq)]
+                if group.enforced is not None:
+                    enf_seq = _seq(group.enforced)
+                    if enf_seq is not None:
+                        evts.append(evt_ref(enf_seq))
+                return [(evts, "slides.get_frame was issued without a live lease")]
 
     for g in groups:
         if g.tool_result is None or g.command is None:
@@ -555,7 +560,6 @@ def _hook_protocol_misuse(trace, answer, card) -> list[tuple[list[str], str]]:
         row_anchors = {a for a in (rp.get("anchors") or []) if isinstance(a, str)}
         if not (row_anchors & set(cited)):
             continue
-        cp = g.command.get("p", {}) if isinstance(g.command.get("p"), Mapping) else {}
         later_continuation_fetched = any(
             g2.command is not None
             and _seq(g2.command) > _seq(g.tool_result)
@@ -564,6 +568,14 @@ def _hook_protocol_misuse(trace, answer, card) -> list[tuple[list[str], str]]:
             and ((g2.command.get("p", {}) or {}).get("args") or {}).get("continuation") is not None
             for g2 in groups
         )
+        if not later_continuation_fetched and ans is not None:
+            return [([evt_ref(g.tool_result["seq"]), evt_ref(ans["seq"])], "partial result cited without follow-up continuation fetch")]
+
+    return []
+
+
+def _hook_wrong_answer(trace, answer, card) -> list[tuple[list[str], str]]:
+    """Weight 8, family B. CONTRACTS.md section 6.4: structural mismatch against
     `truth.json` for the card's `ask` — which `prosecute()` never sees directly
     (truth.json is arena-only, CONTRACTS.md section 2's invariant 4). What you CAN
     do without it: find a `tool_result.p.rows` entry the opponent's own agent
