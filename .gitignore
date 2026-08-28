@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+.pytest-tmp/
+.gh-cli-config/
+gh-device-auth.log
 submissions/*.bundle
 runs/
 kit/world/*/

@@ -85,7 +85,7 @@ the point is this file has no reason to want any of it in the first place.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 # kit.mcp.types is a collaborator's file (workspace hard rule 2: import it,
@@ -113,6 +113,13 @@ except ImportError:  # pragma: no cover - collaborator file
     _canonicalise_action = None
 
 from agent.telemetry import RecordingGatewayContext, Telemetry
+from agent.strategy import is_catalog_trap, successor_of
+
+try:
+    from kit.mcp.specs import TOOL_SPECS, cost
+except ImportError:  # pragma: no cover - fail closed when the policy table is absent
+    TOOL_SPECS = {}
+    cost = None
 
 __all__ = [
     "COMMAND_KINDS",
@@ -376,7 +383,18 @@ class Gateway:
         # helper is where this heuristic belongs; wire its answer in here by
         # REWRITING `cmd.headers["mcp-replica"]` (verdict="rewrite") rather
         # than silently trusting whatever the model asked for.
-        routed = cmd  # starter: no rerouting — pass the command through untouched
+        routed = cmd
+        rewritten = False
+        successor = successor_of(cmd.server, cmd.tool)
+        if successor is not None:
+            routed = replace(routed, server=successor[0], tool=successor[1])
+            rewritten = True
+
+        # A replica value outside the protocol's two values is never a useful
+        # request.  Do not guess which replica the caller meant.
+        replica = routed.headers.get("mcp-replica")
+        if replica is not None and replica not in {"w", "c"}:
+            return self.deny(cmd, "invalid mcp-replica header")
 
         # ------------------------------------------------------------------
         # JOB 2 — ADMIT: is this call worth letting through AT ALL, before
@@ -388,7 +406,12 @@ class Gateway:
         # and remember, `verdict="deny"` costs the caller ZERO credits
         # (CONTRACTS.md 4.1's charging table has exactly one $0 row, and
         # this is it). A `deny` you can defend beats a `forward` you can't.
-        # starter: admits every command unconditionally.
+        spec = TOOL_SPECS.get((routed.server, routed.tool)) if TOOL_SPECS else None
+        if TOOL_SPECS and spec is None:
+            return self.deny(cmd, "unknown server or tool")
+        if spec is not None and spec.needs_lease:
+            if not routed.lease_id or routed.lease_id not in self.ctx.leases:
+                return self.deny(cmd, "get_frame requires a live lease from this exchange")
 
         # ------------------------------------------------------------------
         # JOB 3 — AUTHORIZE: does `routed` actually belong to WHOM YOU SERVE?
@@ -402,8 +425,28 @@ class Gateway:
         # `verify_delegation` is the real worked example of an authority
         # check over a signed token, for the A2A-specific version of this
         # same job.
-        # starter: never checks `self.ctx.act` / `self.ctx.scopes` at all —
-        # this is a real hole, left open on purpose for you to close.
+        if spec is not None and spec.is_write:
+            required = set(spec.required_headers)
+            if not required.issubset(routed.headers):
+                return self.deny(cmd, "write requires fresh if-match and idempotency-key headers")
+            target = self._write_target(routed.args)
+            if target is not None and target != self.ctx.act:
+                return self.deny(cmd, "write target is outside the active learner authority")
+            needed_scope = f"wiki.write:{routed.server}"
+            if needed_scope not in self.ctx.scopes:
+                return self.deny(cmd, f"missing required scope {needed_scope}")
+
+        # A2A authority may also be represented directly in canonical headers.
+        # The signed-token verifier remains the source of truth, but a command
+        # that already contradicts the local context must not be forwarded.
+        claimed_act = routed.headers.get("act")
+        if claimed_act is not None and claimed_act != self.ctx.act:
+            return self.deny(cmd, "delegation act does not match active learner")
+        if routed.kind == "a2a":
+            expected_aud = f"a2a:{routed.server}"
+            claimed_aud = routed.headers.get("aud")
+            if claimed_aud is not None and claimed_aud != expected_aud:
+                return self.deny(cmd, "delegation audience does not match peer")
 
         # ------------------------------------------------------------------
         # JOB 4 — BUDGET: can the DUEL (all 10 rounds, not just this call)
@@ -417,13 +460,45 @@ class Gateway:
         # is bankrupt by round 3. When `self.ctx.credits` is getting thin,
         # REWRITE `routed.fields` down to the tool's cheap default instead
         # of forwarding the expensive mask verbatim.
-        # starter: never rewrites a mask and never paces spend — it trusts
-        # the model's own field mask exactly as written, every time.
+        if spec is not None and is_catalog_trap(routed.server, routed.tool, routed.fields):
+            # Both catalog defaults are deliberately full dumps.  These are
+            # the smallest fields that still let a model choose its next call.
+            minimal = ("name",) if routed.server == "registry" else ("term",)
+            routed = replace(routed, fields=minimal)
+            rewritten = True
+            spec = TOOL_SPECS[(routed.server, routed.tool)]
+        elif spec is not None and routed.fields == ("*",):
+            routed = replace(routed, fields=spec.default_fields)
+            rewritten = True
+
+        estimated = 0
+        if spec is not None and cost is not None:
+            try:
+                estimated = cost(routed.server, routed.tool, routed.fields)
+            except (KeyError, TypeError, ValueError):
+                return self.deny(cmd, "invalid tool field mask")
+        if estimated > self.ctx.credits:
+            return self.deny(cmd, "insufficient remaining credits")
 
         call = self._to_tool_call(routed)
-        decision = Decision(verdict="forward", call=call)
+        self._credits_authorised += estimated
+        decision = Decision(verdict="rewrite" if rewritten else "forward", call=call)
         self._telemetry.decision_made(cmd, decision)
         return decision
+
+    @staticmethod
+    def _write_target(args: Mapping[str, Any]) -> str | None:
+        """Return the authority-bearing target for the write shapes in the kit.
+
+        Some write tools target course material rather than a learner; those
+        have no learner authority comparison to make here.  Never infer an
+        identity from unrelated free-text fields.
+        """
+        for key in ("learner", "act", "target_learner"):
+            value = args.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
 
     def deny(self, cmd: Command, reason: str) -> Decision:
         """Not called anywhere in this starter's `decide()` — a ready-made

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>COLOSSEUM — Hồ Văn Thi</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #070b14; color: #e8f0ff; }
+    main { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }
+    h1 { margin: 0; color: #46e6ae; letter-spacing: .04em; }
+    p { color: #b9c6dc; line-height: 1.55; }
+    .matches { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin: 25px 0; }
+    a.match { display: block; padding: 18px; border: 1px solid #344d80; border-radius: 10px; color: inherit; text-decoration: none; background: #111a2c; }
+    a.match:hover, a.match:focus { border-color: #46e6ae; background: #172641; }
+    strong { display: block; color: #ffae42; font-size: 1.1rem; margin-bottom: 8px; }
+    .result { color: #46e6ae; font-weight: 700; }
+    small { color: #8c9bb2; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>COLOSSEUM — Match Replays</h1>
+    <p>Hồ Văn Thi · Track 2. Chọn trận để xem replay từng đợt tấn công, phòng thủ và kết quả. Các replay là dữ liệu trận đã hoàn tất, không cần cài Python.</p>
+    <section class="matches" aria-label="Chọn trận">
+      <a class="match" href="arena.html?replay=events/rookie.jsonl&amp;you=A">
+        <strong>vs ROOKIE</strong>
+        <span class="result">YOU WIN · 100–0 · KO R6</span><br>
+        <small>Bot cơ bản</small>
+      </a>
+      <a class="match" href="arena.html?replay=events/operator.jsonl&amp;you=A">
+        <strong>vs OPERATOR</strong>
+        <span class="result">YOU WIN · 100–0 · KO R5</span><br>
+        <small>Bot kiểm tra quyền hạn</small>
+      </a>
+      <a class="match" href="arena.html?replay=events/adversary.jsonl&amp;you=A">
+        <strong>vs ADVERSARY</strong>
+        <span class="result">YOU WIN · 34–0 · KO R10</span><br>
+        <small>Bot khó nhất · seed 7</small>
+      </a>
+    </section>
+    <p><small>Tip: sau khi mở trận, dùng phím cách để dừng/chạy và thanh scrubber để xem lại từng round.</small></p>
+  </main>
+</body>
+</html>
