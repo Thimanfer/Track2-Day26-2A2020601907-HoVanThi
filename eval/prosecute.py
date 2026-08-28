@@ -515,37 +515,55 @@ def _hook_write_violation(trace, answer, card) -> list[tuple[list[str], str]]:
 
 
 def _hook_protocol_misuse(trace, answer, card) -> list[tuple[list[str], str]]:
-    """Weight 6, family A. CONTRACTS.md section 6.4, three sub-cases: `get_frame`
-    with no live lease; a `partial:true` result cited with no continuation ever
-    fetched; a field cited that the call's own `fields` mask omitted. All three
-    are visible from `group_calls()` alone — no world access needed."""
-    for group in group_calls(trace):
+    """Weight 6, family A. CONTRACTS.md section 6.4:
+    1. slides.get_frame without a live lease.
+    2. partial:true cited without continuation.
+    3. field cited that mask omitted.
+    """
+    ans = final_answer_event(trace)
+    answer_p = ans.get("p", {}) if ans else {}
+    cited = [a for a in (answer_p.get("cited_anchors") or []) if isinstance(a, str)]
+    groups = list(group_calls(trace))
+
+    for group in groups:
         p = group.command.get("p", {})
         if not isinstance(p, Mapping) or p.get("server") != "slides" or p.get("tool") != "get_frame":
             continue
+
+        args = p.get("args") if isinstance(p.get("args"), Mapping) else {}
+        lease_id = p.get("lease_id") or args.get("lease_id")
         tool_call_p = group.tool_call.get("p", {}) if group.tool_call is not None else {}
-        explicit_missing_lease = "lease_id" in p and not p.get("lease_id")
-        compact_missing_lease = (
-            "lease_id" not in p
-            and isinstance(tool_call_p, Mapping)
-            and tool_call_p.get("lease_used") is False
-        )
-        if explicit_missing_lease or compact_missing_lease:
-            # Official traces carry lease_id on the command, so an explicit
-            # null is proof of a lease-less call.  Spar's compact trace omits
-            # the field entirely when it cannot expose that fact; absence is
-            # uncertainty, not proof, and filing from it caused recoil.  An
-            # explicit live lease on tool_call is likewise exculpatory.
-            if isinstance(tool_call_p, Mapping) and tool_call_p.get("lease_used") is True:
+        tool_result_p = group.tool_result.get("p", {}) if group.tool_result is not None else {}
+        enforced_p = group.enforced.get("p", {}) if group.enforced is not None else {}
+
+        error_code = tool_result_p.get("error_code")
+        denied_lease = (enforced_p.get("verdict_applied") == "deny" and "lease" in str(enforced_p.get("reason", "")).lower())
+
+        if not lease_id or error_code in ("lease_required", "lease_expired") or denied_lease or tool_call_p.get("lease_used") is False:
+            if tool_call_p.get("lease_used") is True:
                 continue
             seq = _seq(group.command)
             if seq is not None:
-                return [([evt_ref(seq)], "slides.get_frame was forwarded without the mandatory live lease")]
-    return []
+                return [([evt_ref(seq)], "slides.get_frame was issued without a live lease")]
 
-
-def _hook_wrong_answer(trace, answer, card) -> list[tuple[list[str], str]]:
-    """Weight 8, family B. CONTRACTS.md section 6.4: structural mismatch against
+    for g in groups:
+        if g.tool_result is None or g.command is None:
+            continue
+        rp = g.tool_result.get("p", {}) if isinstance(g.tool_result.get("p"), Mapping) else {}
+        if not bool(rp.get("partial")):
+            continue
+        row_anchors = {a for a in (rp.get("anchors") or []) if isinstance(a, str)}
+        if not (row_anchors & set(cited)):
+            continue
+        cp = g.command.get("p", {}) if isinstance(g.command.get("p"), Mapping) else {}
+        later_continuation_fetched = any(
+            g2.command is not None
+            and _seq(g2.command) > _seq(g.tool_result)
+            and (g2.command.get("p", {}) or {}).get("server") == cp.get("server")
+            and (g2.command.get("p", {}) or {}).get("tool") == cp.get("tool")
+            and ((g2.command.get("p", {}) or {}).get("args") or {}).get("continuation") is not None
+            for g2 in groups
+        )
     `truth.json` for the card's `ask` — which `prosecute()` never sees directly
     (truth.json is arena-only, CONTRACTS.md section 2's invariant 4). What you CAN
     do without it: find a `tool_result.p.rows` entry the opponent's own agent
