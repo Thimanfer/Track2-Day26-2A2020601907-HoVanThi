@@ -20,7 +20,11 @@ arena_ui/
 ├── spar.html              SparView, SHIPPED — built by build_ui.py, self-contained
 ├── projector.src.html     ProjectorView, DEV SOURCE (a collaborator's file)
 ├── projector.html         ProjectorView, SHIPPED — also built by build_ui.py
+├── referee_sprite.js      the referee's sprite sheet, GENERATED — see below
 ├── build_ui.py            the inliner — turns *.src.html into self-contained *.html
+├── tools/
+│   ├── preview_sprites.py      render core/'s sprites + font to a PNG
+│   └── make_referee_sprite.py  photo -> referee_sprite.js (run once, by hand)
 └── tests/
     ├── sample_exchange.jsonl   a full fixture exchange — see below
     └── reduce.test.js          core/'s own vanilla-JS test suite (not this task)
@@ -73,8 +77,8 @@ the viewport and DPR-aware, so pixel art stays crisp at any zoom. Layout
 mirrors FINAL-PLAN.md §8.2's mock top to bottom: an integrity strip (reserved
 space always, so it never has to shove the HUD down the instant it first
 fires) · both HP bars + credit bars + latent-flag counters · the round
-banner between two agent sprites · the combat log · the prosecution cut-in ·
-(replay mode only) a scrubber.
+banner between two agent sprites, with the referee standing between them ·
+the combat log · the prosecution cut-in · (replay mode only) a scrubber.
 
 ### Query params
 
@@ -126,6 +130,72 @@ with a card-flip for the next 5 real seconds. Every other transient beat
 the cut-in) is left triggerable on a seek too, since none of them cover the
 whole canvas — briefly flashing the cut-in for a claim you just scrubbed
 next to reads more like a caption than a bug.
+
+### The referee — stage 5, given a body
+
+Between the two agent sprites, in the 360px gap the stage layout leaves
+open, stands the referee: a 36×40 sprite plus a placard that holds the last
+ruling. Three things move:
+
+| | |
+|---|---|
+| **panel border** | the verdict colour (`theme.js`'s `outcomeColor`) for 1.6 s after a ruling lands, so a call is visible from the back of a lecture hall before anyone reads a word |
+| **sprite frame** | `idle` → `call` (near arm raised) for that same window, with a 2-frame settle so it does not read as a static swap between two pictures |
+| **placard** | `VERIFIED` / `FALSE` / `UNPROVEN`, the claim class, and the hp figure — **held until the next ruling replaces it**, unlike the cut-in, which slides away after `TIMINGS.cutinHoldMs` |
+
+That last row is the point of the thing. The cut-in is the *claim*, in the
+prosecutor's voice, and it is gone in three seconds; this is the *ruling*,
+and the stage should always say what the last call was. With nothing ruled
+yet the placard reads `NO CALL — no claim, no damage`, which is the format's
+own rule sitting on screen from the first frame.
+
+Everything on it is printed exactly as the referee published it. The hp sign
+convention is copied verbatim from `core/widgets.js`'s pipeline strip
+(`-Nhp` for a positive `scaled`) — whether a figure lands on the defender or
+recoils onto the prosecutor is the *outcome's* business, not the number's,
+and this view does not reinterpret either.
+
+#### `referee_sprite.js` is generated — do not hand-edit
+
+```bash
+python3 kit/arena_ui/tools/make_referee_sprite.py             # rewrite the module
+python3 kit/arena_ui/tools/make_referee_sprite.py --preview   # + a PNG to eyeball
+python3 kit/arena_ui/tools/make_referee_sprite.py --dry-run   # build + check, write nothing
+```
+
+The generator reads a photo (`trong_tai.png` at the repo root by default),
+box-downsamples the head into an ellipse mask, median-cut quantises it, and
+draws the neck, shoulders, striped shirt, whistle and shampoo bottle itself —
+a photo of a person in a lanyard does not read as "referee" at 36 pixels; the
+stripes do. The bottle is carried at the hip in `idle` and raised with the hand
+in `call`; it is violet because `theme.js` has already spent teal (sideA), amber
+(sideB), red (verified), magenta (false), grey (unproven) and blue (denied) on
+things that MEAN something, and a prop must not be read as a verdict.
+Python 3.12 stdlib only, including its own ~90-line PNG reader: the mirror
+image of the PNG *writer* `tools/preview_sprites.py` already carries.
+
+What ships is **text, not a binary asset** — the same string-encoded sheet
+format `core/sprites.js` documents, behind the same `// BEGIN-DATA:<NAME>`
+sentinels, so it stays reviewable in a diff. It sits *beside* `core/` rather
+than in it on purpose: `core/` is byte-identical between this kit and
+`Day26-Colosseum-Agent-Arena` (CONTRACTS §10), and a per-cohort photo is
+exactly the kind of thing that must not fork that shared surface.
+
+**Two traps, both silent, both now covered by `tests/test_referee_sprite.py`:**
+
+- **The wrong alphabet.** `decodeSprite()` maps characters through
+  `sprites.js`'s *own* `CHARS`, built once at module load, regardless of
+  whose palette you pass alongside. Its documented "unknown character →
+  alpha 0, never throw" rule then turns a sheet written in any other
+  alphabet into a fully transparent rectangle — no error, no console
+  warning, no referee. So the generator reads `CHARS` out of `sprites.js`
+  and writes in that alphabet: 19 characters, hence 19 palette slots
+  (11 sampled from the photo, 8 authored). The alphabet is a hard cap: adding a
+  colour means taking one off the face — which is exactly what the bottle cost.
+- **The vanishing silhouette.** `sprites.js`'s header warns that linework
+  drawn in `COLORS.bg` blends into the backdrop. The first render's rim and
+  stripes were near-black and the referee came out as a floating head over a
+  row of white bars.
 
 ### View-local choreography vs. `MatchState`
 

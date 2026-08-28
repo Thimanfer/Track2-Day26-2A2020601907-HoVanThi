@@ -74,7 +74,8 @@
 <script type="module">
 import { normalizeEvent, parseLine } from './core/decode.js';
 import { createInitialState, reduce } from './core/reduce.js';
-import { decoded as SPRITES, drawSprite } from './core/sprites.js';
+import { decoded as SPRITES, decodeAll, drawSprite } from './core/sprites.js';
+import { REFEREE_PALETTE, REFEREE_SHEETS } from './referee_sprite.js';
 import {
   hpBar, creditBar, latentFlags, combatLog, claimCutIn, roundBanner, scrubber,
   pipelinePanel, screenShake, particleBurst, drawPixelText, measurePixelText,
@@ -225,6 +226,7 @@ const fx = {
   reveal: null,                    // {startedAt, cardId, attacker, defender, ask}
   integrity: null,                 // sticky once set — CONTRACTS: "does not clear"
   koAt: null,                      // ms timestamp the KO/duel_end overlay should show from
+  referee: null,                   // {startedAt, outcome, cls, scaled, side} — the last call made
 };
 
 function seenClaimKey(c) {
@@ -279,6 +281,16 @@ function applyFx(prev, next, nowMs, { allowReveal = true } = {}) {
         prosecutingTeam: n.team || side,
         cls: c.cls, evidence: c.evidence, argument: c.argument,
         outcome: c.outcome, weight: c.weight, scaled: c.scaled,
+      };
+      // Stage 5. The cut-in is the CLAIM, in the prosecutor's voice, and it
+      // slides away after TIMINGS.cutinHoldMs. This is the RULING, and it
+      // stays on the referee's placard until the next one replaces it, so
+      // the last call made is always readable on the stage — including
+      // during the long stretches when no cut-in is up.
+      fx.referee = {
+        startedAt: nowMs,
+        outcome: c.outcome, cls: c.cls, scaled: c.scaled,
+        side,                             // the PROSECUTOR — see reduce.js on claim_outcome
       };
     }
 
@@ -433,6 +445,7 @@ const CUTIN_H = LOGICAL_H - CUTIN_Y - SCRUBBER_H - 8;
 const SCRUBBER_Y = CUTIN_Y + CUTIN_H + 4;
 
 const SPRITE_BOX = 112;
+const REFEREE_BOX_W = 148;
 const LAYOUT = {
   hpLeft: { x: LEFT_X, y: HP_Y, w: HALF_W, h: SIZES.hpBarHeight },
   hpRight: { x: RIGHT_X, y: HP_Y, w: HALF_W, h: SIZES.hpBarHeight },
@@ -441,6 +454,15 @@ const LAYOUT = {
   latentLeft: { x: LEFT_X + HALF_W - 52, y: CREDIT_Y - 4 },
   latentRight: { x: RIGHT_X, y: CREDIT_Y - 4 },
   roundBanner: { x: LOGICAL_W / 2 - 120, y: STAGE_Y + 6, w: 240, h: SIZES.roundBannerHeight },
+  // The referee stands in the 360px gap the two agent sprites leave between
+  // them, under the round banner: literally between the two fighters, which
+  // is the whole point of the position. Nothing else was drawn here.
+  referee: {
+    x: LOGICAL_W / 2 - REFEREE_BOX_W / 2,
+    y: STAGE_Y + 6 + SIZES.roundBannerHeight + 6,
+    w: REFEREE_BOX_W,
+    h: STAGE_H - SIZES.roundBannerHeight - 18,
+  },
   spriteA: { x: LOGICAL_W / 2 - 180 - SPRITE_BOX, y: STAGE_Y + STAGE_H / 2 - SPRITE_BOX / 2, w: SPRITE_BOX, h: SPRITE_BOX },
   spriteB: { x: LOGICAL_W / 2 + 180, y: STAGE_Y + STAGE_H / 2 - SPRITE_BOX / 2, w: SPRITE_BOX, h: SPRITE_BOX },
   log: { x: PAD, y: LOG_Y, w: LOGICAL_W - PAD * 2, h: LOG_H },
@@ -478,6 +500,77 @@ function drawSpritePanel(rect, sheet, side, t) {
   const w = canvasSprite.width * scale;
   const h = canvasSprite.height * scale;
   drawSprite(ctx, canvasSprite, rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, scale);
+}
+
+// ---------------------------------------------------------------------------
+// the referee — stage 5 of the exchange, given a body.
+//
+// Decoded here rather than by sprites.js's own eager load because the sheet
+// carries its OWN palette (referee_sprite.js's header explains why: 19 palette
+// slots' worth of a photograph, sharing sprites.js's CHARS but nothing else).
+// `null` when there is no DOM, the same degrade sprites.js's `decoded` does,
+// so importing this page's module graph under Node still never throws.
+// ---------------------------------------------------------------------------
+
+const REFEREE = typeof document === 'undefined'
+  ? null
+  : decodeAll(REFEREE_SHEETS, REFEREE_PALETTE);
+
+const REFEREE_SCALE = 3;          // 36x40 sheet -> 108x120 on the logical canvas
+const REFEREE_CALL_MS = 1600;     // how long the raised-arm frame holds after a ruling
+const REFEREE_PLACARD_H = 22;
+
+/** What the referee's placard reads, given the last ruling. The words are the
+ *  referee's own vocabulary from CONTRACTS section 6.2 — never recomputed
+ *  here, only relabelled: `outcome` and `scaled` are printed exactly as they
+ *  were published (this file's standing rule for anything the referee said). */
+function refereeCall(r) {
+  if (!r) return { verdict: 'NO CALL', detail: 'no claim, no damage', color: COLORS.textDim };
+  const verdict = String(r.outcome || '').toUpperCase() || 'PENDING';
+  // Sign convention copied verbatim from core/widgets.js's pipeline strip
+  // ("-Nhp" for a positive `scaled`): whether an hp figure lands on the
+  // defender or recoils onto the prosecutor is the OUTCOME's business, not
+  // the number's, and this view does not get to reinterpret either.
+  const dmg = r.scaled == null ? '' : ` ${r.scaled > 0 ? '-' : ''}${Math.abs(r.scaled)}hp`;
+  return { verdict, detail: `${r.cls || '?'}${dmg}`, color: outcomeColor(r.outcome) };
+}
+
+function drawReferee(rect, t) {
+  const call = refereeCall(fx.referee);
+  const fresh = fx.referee && (t - fx.referee.startedAt) < REFEREE_CALL_MS;
+
+  // The panel border is the verdict colour while a ruling is fresh, so the
+  // stage says "a call just landed" from across a lecture hall, before anyone
+  // has read a word of it.
+  drawFlatPanel(rect.x, rect.y, rect.w, rect.h, COLORS.panelBg,
+                fresh ? call.color : COLORS.panelBorder);
+
+  const label = 'REFEREE';
+  drawPixelText(ctx, rect.x + (rect.w - measurePixelText(ctx, label, 1)) / 2,
+                rect.y + 5, label, COLORS.textDim, 1);
+
+  if (REFEREE) {
+    const sheet = fresh ? (REFEREE.call || REFEREE.idle) : REFEREE.idle;
+    if (sheet) {
+      const w = sheet.width * REFEREE_SCALE;
+      const h = sheet.height * REFEREE_SCALE;
+      // A 2px settle on a fresh call: the sprite drops back onto its feet as
+      // the arm comes up. Cheap, and it stops the raised arm reading as a
+      // static swap between two pictures.
+      const bob = fresh && (t - fx.referee.startedAt) < 200 ? -2 : 0;
+      drawSprite(ctx, sheet, rect.x + (rect.w - w) / 2,
+                 rect.y + 14 + bob, REFEREE_SCALE);
+    }
+  }
+
+  // The placard: the last ruling, held until the next one replaces it.
+  const py = rect.y + rect.h - REFEREE_PLACARD_H - 4;
+  drawFlatPanel(rect.x + 4, py, rect.w - 8, REFEREE_PLACARD_H, COLORS.bg, call.color);
+  drawPixelText(ctx, rect.x + (rect.w - measurePixelText(ctx, call.verdict, 1)) / 2,
+                py + 4, call.verdict, call.color, 1);
+  const detail = call.detail.slice(0, 22);
+  drawPixelText(ctx, rect.x + (rect.w - measurePixelText(ctx, detail, 1)) / 2,
+                py + 13, detail, COLORS.textDim, 1);
 }
 
 function drawReveal(state, t) {
@@ -610,6 +703,7 @@ function render(nowMs) {
   }, nowMs);
   drawSpritePanel(LAYOUT.spriteA, SPRITES ? SPRITES.agentA : null, YOU, nowMs);
   drawSpritePanel(LAYOUT.spriteB, SPRITES ? SPRITES.agentB : null, OPPONENT, nowMs);
+  drawReferee(LAYOUT.referee, nowMs);
   particleBurst(ctx, LAYOUT.spriteA, fx.burst, nowMs);
 
   // -- combat log --
