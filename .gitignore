@@ -9,4 +9,6 @@ submissions/*.bundle
 runs/
 kit/world/*/
 !kit/world/*.py
+kit/world/*.zip*
 *.local.json
+.vercel/

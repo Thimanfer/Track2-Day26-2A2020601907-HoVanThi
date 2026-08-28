@@ -467,11 +467,74 @@ function drawFlatPanel(x, y, w, h, fill, border) {
   }
 }
 
+const CHARACTER_PORTRAITS = {
+  thayHieu: (typeof Image !== 'undefined') ? new Image() : null,
+  thayDuong: (typeof Image !== 'undefined') ? new Image() : null,
+};
+if (CHARACTER_PORTRAITS.thayHieu) CHARACTER_PORTRAITS.thayHieu.src = 'img/thay_hieu.png';
+if (CHARACTER_PORTRAITS.thayDuong) CHARACTER_PORTRAITS.thayDuong.src = 'img/thay_duong.png';
+
 function drawSpritePanel(rect, sheet, side, t) {
   drawFlatPanel(rect.x, rect.y, rect.w, rect.h, COLORS.panelBg, COLORS.panelBorder);
-  if (!sheet) return; // headless / sprites.js not yet loaded — degrade gracefully
   let frame = fx.spriteFrame[side];
   if (t > fx.spriteUntil[side]) frame = 'idle';
+
+  const portrait = (side === YOU) ? CHARACTER_PORTRAITS.thayHieu : CHARACTER_PORTRAITS.thayDuong;
+  const isSideA = (side === YOU);
+
+  if (portrait && portrait.complete && portrait.naturalWidth > 0) {
+    ctx.save();
+    const pad = 4;
+    const px = rect.x + pad;
+    const py = rect.y + pad;
+    const pw = rect.w - pad * 2;
+    const ph = rect.h - pad * 2;
+
+    ctx.beginPath();
+    const r = 4;
+    ctx.moveTo(px + r, py);
+    ctx.lineTo(px + pw - r, py);
+    ctx.quadraticCurveTo(px + pw, py, px + pw, py + r);
+    ctx.lineTo(px + pw, py + ph - r);
+    ctx.quadraticCurveTo(px + pw, py + ph, px + pw - r, py + ph);
+    ctx.lineTo(px + r, py + ph);
+    ctx.quadraticCurveTo(px, py + ph, px, py + ph - r);
+    ctx.lineTo(px, py + r);
+    ctx.quadraticCurveTo(px, py, px + r, py);
+    ctx.closePath();
+    ctx.clip();
+
+    const minDim = Math.min(portrait.naturalWidth, portrait.naturalHeight);
+    const sx = (portrait.naturalWidth - minDim) / 2;
+    const sy = (portrait.naturalHeight - minDim) / 2;
+    ctx.drawImage(portrait, sx, sy, minDim, minDim, px, py, pw, ph);
+
+    if (frame === 'hurt') {
+      ctx.fillStyle = 'rgba(255, 59, 59, 0.45)';
+      ctx.fillRect(px, py, pw, ph);
+    } else if (frame === 'attack') {
+      ctx.fillStyle = isSideA ? 'rgba(61, 220, 151, 0.3)' : 'rgba(255, 178, 56, 0.3)';
+      ctx.fillRect(px, py, pw, ph);
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.lineWidth = 2;
+    if (frame === 'hurt') {
+      ctx.strokeStyle = '#ff3b3b';
+      ctx.strokeRect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
+    } else if (frame === 'attack') {
+      ctx.strokeStyle = isSideA ? '#3ddc97' : '#ffae42';
+      ctx.strokeRect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
+    } else {
+      ctx.strokeStyle = isSideA ? COLORS.sideA : COLORS.sideB;
+      ctx.strokeRect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (!sheet) return; // headless / sprites.js not yet loaded — degrade gracefully
   const canvasSprite = sheet[frame] || sheet.idle;
   if (!canvasSprite) return;
   const scale = 6;
@@ -542,10 +605,20 @@ let scrubberRects = null; // last rects scrubber() returned, for click hit-testi
 let statusText = 'connecting...';
 
 function labelFor(side) {
-  if (side === YOU) return 'YOU';
+  if (side === YOU) return 'THAY HIEU (YOU)';
   const team = matchState.sides[OPPONENT].team;
-  return team ? String(team).toUpperCase() : 'OPPONENT';
+  if (team) return String(team).toUpperCase();
+  if (typeof window !== 'undefined' && window.location) {
+    const urlParams = new URLSearchParams(window.location.search);
+    const replayParam = (urlParams.get('replay') || '').toLowerCase();
+    const botParam = (urlParams.get('bot') || '').toLowerCase();
+    if (replayParam.includes('adversary') || botParam.includes('adversary')) return 'ADVERSARY';
+    if (replayParam.includes('operator') || botParam.includes('operator')) return 'OPERATOR';
+    if (replayParam.includes('rookie') || botParam.includes('rookie')) return 'ROOKIE';
+  }
+  return 'OPPONENT';
 }
+
 
 function render(nowMs) {
   drainPlaybackQueue(nowMs);
