@@ -40,6 +40,21 @@ def _latest_run() -> str | None:
     return runs[0].name if runs else None
 
 
+def _default_exchange(run: str) -> str:
+    """The exchange id to put in the opened URL: the run's own JSONL, by name.
+
+    spar.py writes `runs/<run>/events.jsonl`, so this is almost always
+    "events" — but it is READ off the directory rather than hardcoded, because
+    the `/events` handler resolves `runs/<run>/<exchange>.jsonl` and a run
+    whose log is named anything else would otherwise open to a blank HUD.
+    """
+    d = RUNS / run
+    names = sorted(p.stem for p in d.glob("*.jsonl")) if d.is_dir() else []
+    if "events" in names:
+        return "events"
+    return names[0] if names else "events"
+
+
 def _read_from(path: Path, after: int, limit: int) -> tuple[list[dict], int, bool]:
     """Complete lines only. Returns (events, next_offset, eof)."""
     if not path.is_file():
@@ -119,6 +134,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", default=None, help="a directory under runs/ (default: newest)")
+    ap.add_argument("--exchange", default=None,
+                    help="the run's JSONL stem (default: derived from the run directory)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-open", action="store_true")
     a = ap.parse_args(argv)
@@ -128,8 +145,16 @@ def main(argv=None) -> int:
         print("no runs yet — try:  python spar.py --bot operator --ui", file=sys.stderr)
         return 2
     Handler.run_name = run
-    url = f"http://localhost:{a.port}/?run={run}"
-    print(f"  arena: {url}\n  serving runs/{run}   (ctrl-c to stop)")
+    exchange = a.exchange or _default_exchange(run)
+    # BOTH params, and that is not cosmetic: spar.src.html goes live only on
+    # `if (RUN_ID && EXCHANGE_ID)` and otherwise sits in its idle HUD forever.
+    # This URL used to carry `?run=` alone, so the one address the tool tells
+    # you to open rendered a permanently empty arena over a run that had
+    # loaded perfectly — the `/events` handler below has always defaulted
+    # `exchange` to "events", so the server was right and only its own
+    # advertised link was wrong.
+    url = f"http://localhost:{a.port}/?run={run}&exchange={exchange}"
+    print(f"  arena: {url}\n  serving runs/{run}/{exchange}.jsonl   (ctrl-c to stop)")
     if not a.no_open:
         webbrowser.open(url)
     try:
